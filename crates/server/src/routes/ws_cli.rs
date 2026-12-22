@@ -136,6 +136,11 @@ fn inbound_scope(message: &CliToServer) -> InboundScope {
             pane_id,
             ..
         }
+        | CliToServer::TerminalImagePasteReceipt {
+            session_id,
+            pane_id,
+            ..
+        }
         | CliToServer::PaneAutopilotState {
             session_id,
             pane_id,
@@ -2391,6 +2396,31 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
                                     crate::session::AutopilotReceipt { outcome, reason },
                                 );
                             }
+                            Ok(CliToServer::TerminalImagePasteReceipt {
+                                session_id,
+                                pane_id,
+                                request_id,
+                                outcome,
+                                path: _,
+                                paste_text,
+                                reason,
+                            }) => {
+                                // Only the tab's instance gets this far, and the waiter
+                                // also names the connection the image was sent to. The
+                                // viewer is sent the text to paste, which already names
+                                // the file; `path` is kept for logs and older readers.
+                                state.sessions.finish_terminal_image_request(
+                                    session_id,
+                                    pane_id,
+                                    cli_id,
+                                    &request_id,
+                                    crate::session::terminal_image::TerminalImageReceipt {
+                                        outcome,
+                                        paste_text,
+                                        reason,
+                                    },
+                                );
+                            }
                             Ok(CliToServer::PaneAutopilotState {
                                 session_id,
                                 pane_id,
@@ -3175,6 +3205,18 @@ mod instance_tests {
                     pane_id: 4,
                     request_id: "autopilot-1".into(),
                     outcome: shared::AutopilotReceiptOutcome::Accepted,
+                    reason: None,
+                },
+                Pane(s, 4),
+            ),
+            (
+                CliToServer::TerminalImagePasteReceipt {
+                    session_id: s,
+                    pane_id: 4,
+                    request_id: "img-1".into(),
+                    outcome: shared::TerminalImagePasteOutcome::Saved,
+                    path: Some("/var/tmp/x.png".into()),
+                    paste_text: Some("/var/tmp/x.png".into()),
                     reason: None,
                 },
                 Pane(s, 4),

@@ -2534,6 +2534,260 @@ async fn handle_pane_autopilot_control(
     });
 }
 
+/// How long a pasted image waits for its tab's instance to save it. Saving
+/// writes up to 10 MB to the machine's disk, behind any frames already queued
+/// for that instance.
+const TERMINAL_IMAGE_RECEIPT_WAIT: Duration = Duration::from_secs(20);
+
+/// Answer one pasted image, to the connection that sent it and to no other,
+/// and only when it negotiated image paste: older native builds drop their
+/// socket on a frame type they do not know.
+async fn send_terminal_image_receipt(
+    state: &AppState,
+    connection_id: &Uuid,
+    session_id: Uuid,
+    pane_id: u32,
+    request_id: String,
+    receipt: crate::session::terminal_image::TerminalImageReceipt,
+) {
+    if !state
+        .sessions
+        .web_supports_capability(connection_id, shared::TERMINAL_IMAGE_PASTE_CAPABILITY)
+    {
+        return;
+    }
+    state
+        .sessions
+        .send_to_web(
+            connection_id,
+            ServerToWeb::TerminalImagePasteReceipt {
+                session_id,
+                pane_id,
+                request_id,
+                outcome: receipt.outcome,
+                paste_text: receipt.paste_text,
+                reason: receipt.reason,
+            },
+        )
+        .await;
+}
+
+/// Why a pasted image is not sent to an instance that did not advertise image
+/// paste: an older CLI drops the frame without an answer.
+fn older_instance_image_paste_refusal(state: &AppState, instance: &InstanceAttachment) -> String {
+    match instance_host(state, instance) {
+        Some(host) => format!(
+            "{host} runs an older APAS that cannot take pasted images. Reboot {host} to update it."
+        ),
+        None => "This tab's machine runs an older APAS that cannot take pasted images. Reboot it to update it."
+            .to_string(),
+    }
+}
+
+/// Check one pasted image and forward it to the instance that runs its tab.
+/// Returns the wait for that instance's receipt, or why the image is refused,
+/// in which case nothing was sent to any instance.
+///
+/// The image is checked here as well as on the tab's machine: a refusal from
+/// here says why without spending the instance's connection on ten megabytes
+/// it would refuse.
+async fn forward_terminal_image_paste(
+    state: &AppState,
+    connection_id: &Uuid,
+    session_id: Uuid,
+    pane_id: u32,
+    request_id: &str,
+    mime_type: &str,
+    data_b64: String,
+) -> Result<
+    tokio::sync::oneshot::Receiver<crate::session::terminal_image::TerminalImageReceipt>,
+    String,
+> {
+    use crate::session::terminal_image::{TerminalImageForwardError, TerminalImageTarget};
+    let session_id = target_session(state, connection_id, Some(session_id), None)
+        .await
+        .map_err(|refusal| refusal.unwrap_or("Project is unavailable").to_string())?;
+    // Held until the image is handed over, as input holds it: a project being
+    // suspended or deleted waits for it, and none is forwarded after.
+    let Ok((_project_id, _project_guard)) = state
+        .active_session_operation(&session_id.to_string())
+        .await
+    else {
+        return Err("Project is unavailable".to_string());
+    };
+    if data_b64.len() > shared::terminal_image_max_base64_len() {
+        return Err(shared::TERMINAL_IMAGE_TOO_LARGE.to_string());
+    }
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(data_b64.as_bytes())
+        .map_err(|_| "The pasted image could not be read.".to_string())?;
+    let format = shared::check_terminal_image(mime_type, &bytes)?;
+    drop(bytes);
+    let owner = match state.sessions.terminal_image_target(&session_id, pane_id) {
+        TerminalImageTarget::Unlisted => return Err("This tab is no longer available.".to_string()),
+        TerminalImageTarget::NotTerminal => {
+            return Err("Images can be pasted only into terminal tabs.".to_string())
+        }
+        TerminalImageTarget::ReadOnly => {
+            return Err(read_only_pane_refusal(state, &session_id, pane_id)
+                .unwrap_or_else(|| "This tab is read-only.".to_string()))
+        }
+        TerminalImageTarget::Tab(PaneOwner::Instance(owner)) => owner,
+        TerminalImageTarget::Tab(PaneOwner::NotRunning {
+            machine_id,
+            hostname,
+        }) => {
+            return Err(not_running_message(
+                state,
+                &session_id,
+                machine_id,
+                hostname,
+            ))
+        }
+        TerminalImageTarget::Tab(PaneOwner::NoInstance) => {
+            return Err("CLI client not connected".to_string())
+        }
+    };
+    if let Some(refusal) = instance_access_refusal(state, connection_id, &session_id, &owner).await
+    {
+        return Err(refusal);
+    }
+    if !state
+        .sessions
+        .cli_supports_capability(&owner.cli_id, shared::TERMINAL_IMAGE_PASTE_CAPABILITY)
+    {
+        return Err(older_instance_image_paste_refusal(state, &owner));
+    }
+    state
+        .sessions
+        .forward_terminal_image(
+            session_id,
+            pane_id,
+            owner.cli_id,
+            request_id,
+            // The format the bytes are in, which the instance names the file
+            // after, whatever the browser called it.
+            format.mime_type().to_string(),
+            data_b64,
+        )
+        .map_err(|error| match error {
+            TerminalImageForwardError::AlreadyWaiting => {
+                "An image with this identifier is already being saved for this tab."
+            }
+            TerminalImageForwardError::Undelivered => {
+                "The project runtime is unavailable; the image was not sent to the tab."
+            }
+        })
+        .map_err(str::to_string)
+}
+
+/// `PasteTerminalImage`: save an image pasted or dropped into a terminal tab
+/// on the machine that runs the tab.
+///
+/// Every answer is one `TerminalImagePasteReceipt` to the requesting
+/// connection: a refusal with its reason, the instance's answer, or not
+/// confirmed when the instance does not answer in time. The answer is awaited
+/// in a task of its own, so a slow instance cannot hold up this connection's
+/// other frames. Nothing is written to the terminal here; the viewer pastes
+/// the receipt's text.
+///
+/// `receipt_wait` is [`TERMINAL_IMAGE_RECEIPT_WAIT`]; tests shorten it.
+async fn handle_terminal_image_paste(
+    state: &AppState,
+    connection_id: &Uuid,
+    command: WebToServer,
+    receipt_wait: Duration,
+) {
+    use crate::session::terminal_image::TerminalImageReceipt;
+    let WebToServer::PasteTerminalImage {
+        session_id,
+        pane_id,
+        request_id,
+        mime_type,
+        data_b64,
+    } = command
+    else {
+        return;
+    };
+    if state.sessions.get_web_user(connection_id).is_none() {
+        return;
+    }
+    // Checked first: everything below is answered with a frame that only a
+    // connection that negotiated image paste is ever sent.
+    if !state
+        .sessions
+        .web_supports_capability(connection_id, shared::TERMINAL_IMAGE_PASTE_CAPABILITY)
+    {
+        send_policy_error(
+            state,
+            connection_id,
+            "This client did not negotiate image paste; reload it after updating the web deployment",
+        )
+        .await;
+        return;
+    }
+    if !shared::is_valid_terminal_image_request_id(&request_id) {
+        send_policy_error(
+            state,
+            connection_id,
+            "Invalid image paste request identifier",
+        )
+        .await;
+        return;
+    }
+    let receiver = match forward_terminal_image_paste(
+        state,
+        connection_id,
+        session_id,
+        pane_id,
+        &request_id,
+        &mime_type,
+        data_b64,
+    )
+    .await
+    {
+        Ok(receiver) => receiver,
+        Err(reason) => {
+            send_terminal_image_receipt(
+                state,
+                connection_id,
+                session_id,
+                pane_id,
+                request_id,
+                TerminalImageReceipt::refused(reason),
+            )
+            .await;
+            return;
+        }
+    };
+    let state = state.clone();
+    let connection_id = *connection_id;
+    tokio::spawn(async move {
+        let receipt = match tokio::time::timeout(receipt_wait, receiver).await {
+            Ok(Ok(receipt)) => receipt,
+            // No receipt in time, or the instance's connection closed first.
+            // The image may have been saved; nothing was pasted.
+            _ => {
+                state.sessions.drop_abandoned_terminal_image_request(
+                    session_id,
+                    pane_id,
+                    &request_id,
+                );
+                TerminalImageReceipt::uncertain()
+            }
+        };
+        send_terminal_image_receipt(
+            &state,
+            &connection_id,
+            session_id,
+            pane_id,
+            request_id,
+            receipt,
+        )
+        .await;
+    });
+}
+
 /// Answer one change to a project's saved prompts, to the connection that
 /// sent it and to no other, and only when it negotiated saved prompts:
 /// older native builds drop their socket on a frame type they do not know.
@@ -7853,6 +8107,7 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
                                                     | shared::TAB_AUTOPILOT_CAPABILITY
                                                     | shared::PROJECT_AUTOPILOT_PROMPTS_CAPABILITY
                                                     | shared::PROJECT_OPEN_STATE_CAPABILITY
+                                                    | shared::TERMINAL_IMAGE_PASTE_CAPABILITY
                                                     | "mobile_bootstrap_v1"
                                                     | "mobile_coding_mutations_v1"
                                                     | "mobile_terminal_v1"
@@ -9375,6 +9630,15 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
                         &connection_id,
                         command,
                         AUTOPILOT_RECEIPT_WAIT,
+                    )
+                    .await;
+                }
+                Ok(command @ WebToServer::PasteTerminalImage { .. }) => {
+                    handle_terminal_image_paste(
+                        &state,
+                        &connection_id,
+                        command,
+                        TERMINAL_IMAGE_RECEIPT_WAIT,
                     )
                     .await;
                 }
@@ -14313,6 +14577,338 @@ mod project_instance_tests {
             (shared::AddPaneStatus::Routed, Some(77))
         );
         server.abort();
+    }
+
+    // ---- Images pasted into terminal tabs ------------------------------
+
+    /// What the CLI of a machine that saves pasted images advertises.
+    const IMAGE_PASTE_CLI: &[&str] = &[
+        PROJECT_INSTANCES_CAPABILITY,
+        shared::PROJECT_POLICY_CAPABILITY,
+        shared::TERMINAL_IMAGE_PASTE_CAPABILITY,
+    ];
+    /// What a web client that pastes images negotiates.
+    const IMAGE_PASTE_VIEWER: &[&str] = &[
+        PROJECT_INSTANCES_CAPABILITY,
+        shared::TERMINAL_IMAGE_PASTE_CAPABILITY,
+    ];
+    /// The smallest file a check reads as a PNG.
+    const TINY_PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR";
+
+    fn png_b64() -> String {
+        base64::engine::general_purpose::STANDARD.encode(TINY_PNG)
+    }
+
+    /// `viewer` pastes an image into the tab `pane_id`, with a short receipt
+    /// wait so an unanswered paste is settled quickly.
+    async fn paste_image(
+        p: &Project,
+        viewer: &Uuid,
+        pane_id: u32,
+        request_id: &str,
+        mime_type: &str,
+        data_b64: String,
+    ) {
+        handle_terminal_image_paste(
+            &p.state,
+            viewer,
+            WebToServer::PasteTerminalImage {
+                session_id: p.session,
+                pane_id,
+                request_id: request_id.to_string(),
+                mime_type: mime_type.to_string(),
+                data_b64,
+            },
+            Duration::from_millis(300),
+        )
+        .await;
+    }
+
+    /// A paste receipt as a viewer reads it.
+    type ImageReceipt = (
+        String,
+        shared::TerminalImagePasteOutcome,
+        Option<String>,
+        Option<String>,
+    );
+
+    fn image_receipts(messages: &[ServerToWeb]) -> Vec<ImageReceipt> {
+        messages
+            .iter()
+            .filter_map(|message| match message {
+                ServerToWeb::TerminalImagePasteReceipt {
+                    request_id,
+                    outcome,
+                    paste_text,
+                    reason,
+                    ..
+                } => Some((
+                    request_id.clone(),
+                    *outcome,
+                    paste_text.clone(),
+                    reason.clone(),
+                )),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn image_refused(request_id: &str, reason: &str) -> ImageReceipt {
+        (
+            request_id.to_string(),
+            shared::TerminalImagePasteOutcome::Refused,
+            None,
+            Some(reason.to_string()),
+        )
+    }
+
+    async fn next_image_receipt(web: &mut Endpoint<ServerToWeb>) -> ImageReceipt {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let message = web.rx.recv().await.expect("web sender closed");
+                if let Some(receipt) = image_receipts(&[message]).pop() {
+                    return receipt;
+                }
+            }
+        })
+        .await
+        .expect("the paste is answered")
+    }
+
+    /// The images an instance was forwarded: pane, request id, MIME type and
+    /// payload.
+    fn forwarded_images(cli: &mut Endpoint<ServerToCli>) -> Vec<(u32, String, String, String)> {
+        cli.drain()
+            .into_iter()
+            .filter_map(|message| match message {
+                ServerToCli::PasteTerminalImage {
+                    pane_id,
+                    request_id,
+                    mime_type,
+                    data_b64,
+                    ..
+                } => Some((pane_id, request_id, mime_type, data_b64)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A pasted image reaches only the instance that runs its tab, and the
+    /// text that instance answers with is sent back to the requesting
+    /// connection and to no other viewer.
+    #[tokio::test]
+    async fn a_pasted_image_reaches_only_the_machine_that_runs_the_tab() {
+        let p = project().await;
+        let mut a = p.instance_with(p.m5, HOST_A, IMAGE_PASTE_CLI);
+        let mut b = p.instance_with(p.m6, HOST_B, IMAGE_PASTE_CLI);
+        let mut web = p.viewer(p.owner, IMAGE_PASTE_VIEWER);
+        let mut other_web = p.viewer(p.owner, IMAGE_PASTE_VIEWER);
+        p.roster(vec![
+            pane(3, Some(p.m5), Some(HOST_A)),
+            pane(4, Some(p.m6), Some(HOST_B)),
+        ]);
+        web.drain();
+        other_web.drain();
+
+        paste_image(&p, &web.id, 4, "img-1", "image/png", png_b64()).await;
+        assert!(forwarded_images(&mut a).is_empty());
+        assert_eq!(
+            forwarded_images(&mut b),
+            vec![(4, "img-1".to_string(), "image/png".to_string(), png_b64())]
+        );
+        let saved = crate::session::terminal_image::TerminalImageReceipt {
+            outcome: shared::TerminalImagePasteOutcome::Saved,
+            paste_text: Some("/var/tmp/apas-pasted-images-1000/p/pane-4/a.png".to_string()),
+            reason: None,
+        };
+        assert!(!p.state.sessions.finish_terminal_image_request(
+            p.session,
+            4,
+            a.id,
+            "img-1",
+            saved.clone()
+        ));
+        assert!(p
+            .state
+            .sessions
+            .finish_terminal_image_request(p.session, 4, b.id, "img-1", saved));
+        assert_eq!(
+            next_image_receipt(&mut web).await,
+            (
+                "img-1".to_string(),
+                shared::TerminalImagePasteOutcome::Saved,
+                Some("/var/tmp/apas-pasted-images-1000/p/pane-4/a.png".to_string()),
+                None
+            )
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(image_receipts(&other_web.drain()).is_empty());
+    }
+
+    /// The bytes decide the format: a JPEG a browser labelled PNG is
+    /// forwarded as a JPEG, so the tab's machine names the file after what
+    /// it is.
+    #[tokio::test]
+    async fn a_mislabelled_image_is_forwarded_as_what_it_is() {
+        let p = project().await;
+        let mut a = p.instance_with(p.m5, HOST_A, IMAGE_PASTE_CLI);
+        let web = p.viewer(p.owner, IMAGE_PASTE_VIEWER);
+        p.roster(vec![pane(3, Some(p.m5), Some(HOST_A))]);
+        let jpeg =
+            base64::engine::general_purpose::STANDARD.encode([0xFF, 0xD8, 0xFF, 0xE0, 0, 0x10]);
+        paste_image(&p, &web.id, 3, "img-jpeg", "image/png", jpeg.clone()).await;
+        assert_eq!(
+            forwarded_images(&mut a),
+            vec![(3, "img-jpeg".to_string(), "image/jpeg".to_string(), jpeg)]
+        );
+    }
+
+    /// What cannot be pasted is refused with its reason, and nothing reaches
+    /// any instance: a payload that is not an image, an unsupported type, an
+    /// image larger than the limit, a structured pane, a tab of a retired
+    /// provider, a tab that is not listed, and a tab whose machine is not
+    /// running the project.
+    #[tokio::test]
+    async fn a_paste_that_cannot_be_served_is_refused_with_its_reason() {
+        let p = project().await;
+        let mut a = p.instance_with(p.m5, HOST_A, IMAGE_PASTE_CLI);
+        let mut web = p.viewer(p.owner, IMAGE_PASTE_VIEWER);
+        let mut agent = pane(6, Some(p.m5), Some(HOST_A));
+        agent.kind = shared::PaneKind::Agent;
+        let mut retired = pane(7, Some(p.m5), Some(HOST_A));
+        retired.provider = shared::Provider::Pi;
+        p.roster(vec![
+            pane(3, Some(p.m5), Some(HOST_A)),
+            agent,
+            retired,
+            pane(5, Some(Uuid::new_v4()), Some(HOST_C)),
+        ]);
+        web.drain();
+
+        let text = base64::engine::general_purpose::STANDARD.encode(b"just some text");
+        paste_image(&p, &web.id, 3, "not-image", "image/png", text).await;
+        paste_image(&p, &web.id, 3, "svg", "image/svg+xml", png_b64()).await;
+        paste_image(&p, &web.id, 3, "bad-b64", "image/png", "@@@".to_string()).await;
+        let huge = "A".repeat(shared::terminal_image_max_base64_len() + 4);
+        paste_image(&p, &web.id, 3, "huge", "image/png", huge).await;
+        paste_image(&p, &web.id, 6, "agent", "image/png", png_b64()).await;
+        paste_image(&p, &web.id, 7, "retired", "image/png", png_b64()).await;
+        paste_image(&p, &web.id, 9, "unlisted", "image/png", png_b64()).await;
+        paste_image(&p, &web.id, 5, "stopped", "image/png", png_b64()).await;
+
+        let delivered = web.drain();
+        let receipts = image_receipts(&delivered);
+        assert_eq!(receipts.len(), 8, "{receipts:?}");
+        assert_eq!(
+            receipts[0],
+            image_refused("not-image", shared::TERMINAL_IMAGE_UNSUPPORTED)
+        );
+        assert_eq!(
+            receipts[1],
+            image_refused("svg", shared::TERMINAL_IMAGE_UNSUPPORTED)
+        );
+        assert_eq!(
+            receipts[2],
+            image_refused("bad-b64", "The pasted image could not be read.")
+        );
+        assert_eq!(
+            receipts[3],
+            image_refused("huge", shared::TERMINAL_IMAGE_TOO_LARGE)
+        );
+        assert_eq!(
+            receipts[4],
+            image_refused("agent", "Images can be pasted only into terminal tabs.")
+        );
+        assert_eq!(receipts[5].0, "retired");
+        assert_eq!(receipts[5].1, shared::TerminalImagePasteOutcome::Refused);
+        assert!(
+            receipts[5]
+                .3
+                .as_deref()
+                .is_some_and(|reason| reason.contains("read-only")),
+            "{:?}",
+            receipts[5]
+        );
+        assert_eq!(
+            receipts[6],
+            image_refused("unlisted", "This tab is no longer available.")
+        );
+        assert_eq!(receipts[7], image_refused("stopped", &not_running(HOST_C)));
+        assert!(errors(&delivered).is_empty());
+        assert!(forwarded_images(&mut a).is_empty());
+    }
+
+    /// Image paste needs both ends. A tab on a machine whose CLI cannot save
+    /// pasted images is refused with the update text and sent nothing,
+    /// because an older CLI drops the frame without an answer. A viewer that
+    /// did not negotiate image paste gets an error, never a receipt frame,
+    /// which would close an older native build's socket.
+    #[tokio::test]
+    async fn image_paste_is_gated_on_the_viewer_and_on_the_tabs_instance() {
+        let p = project().await;
+        let mut a = p.instance_with(p.m5, HOST_A, IMAGE_PASTE_CLI);
+        // zoo-006 has not been rebooted to update yet.
+        let mut b = p.instance(p.m6, HOST_B);
+        let mut web = p.viewer(p.owner, IMAGE_PASTE_VIEWER);
+        let mut older_web = p.viewer(p.owner, &[PROJECT_INSTANCES_CAPABILITY]);
+        p.roster(vec![
+            pane(3, Some(p.m5), Some(HOST_A)),
+            pane(4, Some(p.m6), Some(HOST_B)),
+        ]);
+        web.drain();
+        older_web.drain();
+
+        paste_image(&p, &web.id, 4, "older-machine", "image/png", png_b64()).await;
+        assert_eq!(
+            image_receipts(&web.drain()),
+            vec![image_refused(
+                "older-machine",
+                "zoo-006 runs an older APAS that cannot take pasted images. Reboot zoo-006 to update it."
+            )]
+        );
+        assert!(forwarded_images(&mut b).is_empty());
+
+        paste_image(&p, &older_web.id, 3, "older-viewer", "image/png", png_b64()).await;
+        let delivered = older_web.drain();
+        assert!(image_receipts(&delivered).is_empty());
+        assert_eq!(
+            errors(&delivered),
+            vec![
+                "This client did not negotiate image paste; reload it after updating the web deployment"
+                    .to_string()
+            ]
+        );
+        assert!(forwarded_images(&mut a).is_empty());
+
+        paste_image(&p, &web.id, 3, "", "image/png", png_b64()).await;
+        assert_eq!(
+            errors(&web.drain()),
+            vec!["Invalid image paste request identifier".to_string()]
+        );
+        assert!(forwarded_images(&mut a).is_empty());
+    }
+
+    /// A paste its instance does not answer in time is reported as not
+    /// confirmed, never as saved or refused, and its waiter is dropped.
+    #[tokio::test]
+    async fn an_unanswered_paste_is_not_confirmed() {
+        let p = project().await;
+        let mut a = p.instance_with(p.m5, HOST_A, IMAGE_PASTE_CLI);
+        let mut web = p.viewer(p.owner, IMAGE_PASTE_VIEWER);
+        p.roster(vec![pane(3, Some(p.m5), Some(HOST_A))]);
+        web.drain();
+        paste_image(&p, &web.id, 3, "slow", "image/png", png_b64()).await;
+        assert_eq!(forwarded_images(&mut a).len(), 1);
+        assert_eq!(
+            next_image_receipt(&mut web).await,
+            (
+                "slow".to_string(),
+                shared::TerminalImagePasteOutcome::Uncertain,
+                None,
+                None
+            )
+        );
+        assert_eq!(p.state.sessions.terminal_image_waiter_count(), 0);
     }
 
     /// What the CLI of a machine that has autopilot advertises.

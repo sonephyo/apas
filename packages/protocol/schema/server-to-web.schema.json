@@ -1580,6 +1580,50 @@
       ]
     },
     {
+      "description": "The answer to one [`WebToServer::PasteTerminalImage`], sent to the\nrequesting connection only, and only when it negotiated\n[`crate::TERMINAL_IMAGE_PASTE_CAPABILITY`]. `paste_text` comes with\n`Saved`: the viewer pastes it into the tab once, as any paste.",
+      "type": "object",
+      "properties": {
+        "outcome": {
+          "$ref": "#/$defs/TerminalImagePasteOutcome"
+        },
+        "pane_id": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "paste_text": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "request_id": {
+          "type": "string"
+        },
+        "session_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "type": {
+          "type": "string",
+          "const": "terminal_image_paste_receipt"
+        }
+      },
+      "required": [
+        "type",
+        "session_id",
+        "pane_id",
+        "request_id",
+        "outcome"
+      ]
+    },
+    {
       "description": "The answer to one [`WebToServer::ControlPaneAutopilot`], sent to the\nrequesting connection only.",
       "type": "object",
       "properties": {
@@ -4854,6 +4898,26 @@
           "description": "Session ended",
           "type": "string",
           "const": "ended"
+        }
+      ]
+    },
+    "TerminalImagePasteOutcome": {
+      "description": "How the tab's instance answered one pasted image.",
+      "oneOf": [
+        {
+          "description": "The image is saved on the tab's machine; `paste_text` is what to paste.",
+          "type": "string",
+          "const": "saved"
+        },
+        {
+          "description": "Nothing was saved, for the reason given.",
+          "type": "string",
+          "const": "refused"
+        },
+        {
+          "description": "No answer in time. The image may have been saved; nothing was pasted.\nA client never sends it again by itself.",
+          "type": "string",
+          "const": "uncertain"
         }
       ]
     },

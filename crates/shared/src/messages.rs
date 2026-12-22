@@ -589,6 +589,22 @@ pub enum CliToServer {
         reason: Option<String>,
     },
 
+    /// How the tab's instance answered one [`ServerToCli::PasteTerminalImage`].
+    /// `Saved` carries the saved file's `path` and the `paste_text` the
+    /// viewer pastes into the tab; `Refused` carries the reason.
+    TerminalImagePasteReceipt {
+        session_id: Uuid,
+        pane_id: u32,
+        request_id: String,
+        outcome: crate::TerminalImagePasteOutcome,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        paste_text: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+
     /// What one OMP terminal tab reports about autopilot. Sent on every
     /// change and for every OMP tab after each registration.
     PaneAutopilotState {
@@ -942,6 +958,19 @@ pub enum ServerToCli {
         rows: u16,
     },
 
+    /// An image pasted into a terminal tab, for the tab's instance to save on
+    /// its machine. Sent only to an instance that advertised
+    /// [`crate::TERMINAL_IMAGE_PASTE_CAPABILITY`], and answered with exactly
+    /// one [`CliToServer::TerminalImagePasteReceipt`]. Nothing is written to
+    /// the terminal: the viewer pastes the receipt's text itself.
+    PasteTerminalImage {
+        session_id: Uuid,
+        pane_id: u32,
+        request_id: String,
+        mime_type: String,
+        data_b64: String,
+    },
+
     /// Run one bounded stage using the CLI's isolated no-tools summarizer.
     GeneratePaneWorkSummary {
         job: crate::PaneWorkSummaryGenerationJob,
@@ -1071,6 +1100,7 @@ impl ServerToCli {
             | Self::UpdatePaneManualMode { pane_id, .. }
             | Self::TerminalInput { pane_id, .. }
             | Self::TerminalResize { pane_id, .. }
+            | Self::PasteTerminalImage { pane_id, .. }
             | Self::ControlPaneAutopilot { pane_id, .. } => Pane(*pane_id),
             // The summarizer runs no tools, but it hands this pane's
             // conversation to a provider under the receiving host's own
@@ -2144,6 +2174,21 @@ pub enum WebToServer {
         rows: u16,
     },
 
+    /// An image the person pasted or dropped into a terminal tab. The server
+    /// checks it and forwards it as [`ServerToCli::PasteTerminalImage`] to the
+    /// instance that runs the tab, and answers the requesting connection, and
+    /// no other, with one [`ServerToWeb::TerminalImagePasteReceipt`]. Only a
+    /// viewer that negotiated [`crate::TERMINAL_IMAGE_PASTE_CAPABILITY`] may
+    /// send it. `data_b64` is the image's bytes, at most
+    /// [`crate::TERMINAL_IMAGE_MAX_BYTES`] before base64.
+    PasteTerminalImage {
+        session_id: Uuid,
+        pane_id: u32,
+        request_id: String,
+        mime_type: String,
+        data_b64: String,
+    },
+
     /// Web opened a terminal pane and wants the current scrollback.
     /// Server replies `ServerToWeb::TerminalSnapshot` from its in-memory
     /// ring buffer; no CLI round-trip, so reattach is instant and works
@@ -2822,6 +2867,21 @@ pub enum ServerToWeb {
         summary: crate::PaneWorkSummary,
         #[serde(default)]
         availability: crate::PaneWorkSummaryAvailability,
+    },
+
+    /// The answer to one [`WebToServer::PasteTerminalImage`], sent to the
+    /// requesting connection only, and only when it negotiated
+    /// [`crate::TERMINAL_IMAGE_PASTE_CAPABILITY`]. `paste_text` comes with
+    /// `Saved`: the viewer pastes it into the tab once, as any paste.
+    TerminalImagePasteReceipt {
+        session_id: Uuid,
+        pane_id: u32,
+        request_id: String,
+        outcome: crate::TerminalImagePasteOutcome,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        paste_text: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
     },
 
     /// The answer to one [`WebToServer::ControlPaneAutopilot`], sent to the
@@ -6550,6 +6610,18 @@ mod project_instances_tests {
                     pane_id: 3,
                     cols: 80,
                     rows: 24,
+                },
+                Pane(3),
+            ),
+            // The image is saved on the machine that runs the tab, because
+            // that is where the tab's agent reads the pasted path.
+            (
+                ServerToCli::PasteTerminalImage {
+                    session_id: s,
+                    pane_id: 3,
+                    request_id: "img-1".into(),
+                    mime_type: "image/png".into(),
+                    data_b64: "iVBORw0KGgo=".into(),
                 },
                 Pane(3),
             ),

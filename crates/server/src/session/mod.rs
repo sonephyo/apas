@@ -17,6 +17,7 @@ pub(crate) mod load;
 mod local_projects;
 pub mod open_state;
 pub mod pane_launches;
+pub mod terminal_image;
 pub(crate) use autopilot::AutopilotReceipt;
 pub use instances::{
     AttachOutcome, CliRouteOutcome, InboundPaneVerdict, InstanceAttachment, InstanceDetach,
@@ -159,6 +160,11 @@ pub struct SessionManager {
     /// arrived, by session, pane and request id. Removed on receipt, on
     /// disconnect, or when the requester stops waiting.
     autopilot_waiters: DashMap<(Uuid, u32, String), autopilot::AutopilotWaiter>,
+    /// Images pasted into terminal tabs, forwarded to the tab's instance,
+    /// whose receipt has not arrived, by session, pane and request id.
+    /// Removed on receipt, on disconnect, or when the requester stops
+    /// waiting.
+    terminal_image_waiters: DashMap<(Uuid, u32, String), terminal_image::TerminalImageWaiter>,
     /// Changes to a session's saved autopilot prompts forwarded to its
     /// primary instance whose receipt has not arrived, by session and request
     /// id. Removed on receipt, on disconnect, or when the requester stops
@@ -533,6 +539,7 @@ impl SessionManager {
             omp_answer_waiters: DashMap::new(),
             autopilot_request_ids: DashMap::new(),
             autopilot_waiters: DashMap::new(),
+            terminal_image_waiters: DashMap::new(),
             autopilot_prompts_waiters: DashMap::new(),
             mutation_requests: DashMap::new(),
             mutation_request_order: DashMap::new(),
@@ -1024,6 +1031,8 @@ impl SessionManager {
             .retain(|_, pending| pending.cli_id != *cli_id);
         // Dropping a waiter answers its request as not confirmed at once.
         self.autopilot_waiters
+            .retain(|_, pending| pending.cli_id != *cli_id);
+        self.terminal_image_waiters
             .retain(|_, pending| pending.cli_id != *cli_id);
         self.autopilot_prompts_waiters
             .retain(|_, pending| pending.cli_id != *cli_id);

@@ -609,6 +609,16 @@ export type ServerToWeb =
       [k: string]: unknown;
     }
   | {
+      outcome: TerminalImagePasteOutcome;
+      pane_id: number;
+      paste_text?: string | null;
+      reason?: string | null;
+      request_id: string;
+      session_id: string;
+      type: "terminal_image_paste_receipt";
+      [k: string]: unknown;
+    }
+  | {
       outcome: AutopilotReceiptOutcome;
       pane_id: number;
       reason?: string | null;
@@ -827,6 +837,10 @@ export type LocalProjectRegistrationResult =
       status: "failed";
       [k: string]: unknown;
     };
+/**
+ * How the tab's instance answered one pasted image.
+ */
+export type TerminalImagePasteOutcome = "saved" | "refused" | "uncertain";
 /**
  * How a request was answered. `Accepted` means the tab took the request; the
  * displayed state changes only when the tab reports it.
@@ -1444,6 +1458,15 @@ export type WebToServer =
       rows: number;
       session_id: string;
       type: "terminal_resize";
+      [k: string]: unknown;
+    }
+  | {
+      data_b64: string;
+      mime_type: string;
+      pane_id: number;
+      request_id: string;
+      session_id: string;
+      type: "paste_terminal_image";
       [k: string]: unknown;
     }
   | {

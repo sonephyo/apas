@@ -551,6 +551,26 @@ async fn run_connection(
                             })
                             .await;
                     }
+                    // Remote-only mode does not advertise image paste, so the
+                    // server should never send this; answer it anyway, once.
+                    Ok(ServerToCli::PasteTerminalImage {
+                        session_id,
+                        pane_id,
+                        request_id,
+                        ..
+                    }) => {
+                        let _ = ws_tx_clone
+                            .send(CliToServer::TerminalImagePasteReceipt {
+                                session_id,
+                                pane_id,
+                                request_id,
+                                outcome: shared::TerminalImagePasteOutcome::Refused,
+                                path: None,
+                                paste_text: None,
+                                reason: Some("Remote-only mode has no terminal tabs".into()),
+                            })
+                            .await;
+                    }
                     // Remote-only mode does not advertise saved prompts, so the
                     // server should never send this; answer it anyway, once.
                     Ok(ServerToCli::UpdateAutopilotPrompts {

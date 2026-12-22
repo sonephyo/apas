@@ -1772,6 +1772,42 @@
       ]
     },
     {
+      "description": "An image the person pasted or dropped into a terminal tab. The server\nchecks it and forwards it as [`ServerToCli::PasteTerminalImage`] to the\ninstance that runs the tab, and answers the requesting connection, and\nno other, with one [`ServerToWeb::TerminalImagePasteReceipt`]. Only a\nviewer that negotiated [`crate::TERMINAL_IMAGE_PASTE_CAPABILITY`] may\nsend it. `data_b64` is the image's bytes, at most\n[`crate::TERMINAL_IMAGE_MAX_BYTES`] before base64.",
+      "type": "object",
+      "properties": {
+        "data_b64": {
+          "type": "string"
+        },
+        "mime_type": {
+          "type": "string"
+        },
+        "pane_id": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "request_id": {
+          "type": "string"
+        },
+        "session_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "type": {
+          "type": "string",
+          "const": "paste_terminal_image"
+        }
+      },
+      "required": [
+        "type",
+        "session_id",
+        "pane_id",
+        "request_id",
+        "mime_type",
+        "data_b64"
+      ]
+    },
+    {
       "description": "Web opened a terminal pane and wants the current scrollback.\nServer replies `ServerToWeb::TerminalSnapshot` from its in-memory\nring buffer; no CLI round-trip, so reattach is instant and works\neven while the CLI is mid-reconnect.",
       "type": "object",
       "properties": {
