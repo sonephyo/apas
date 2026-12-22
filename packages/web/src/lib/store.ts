@@ -12,6 +12,18 @@ import {
   type TerminalLifecycle,
 } from "./terminalBus";
 import {
+  abandonTerminalImagePastes,
+  applyTerminalImageReceipt,
+  awaitTerminalImageReceipt,
+  newTerminalImageRequestId,
+  readFileAsBase64,
+  settleTerminalImagePaste,
+  TERMINAL_IMAGE_PASTE_CAPABILITY,
+  TERMINAL_IMAGE_TEXTS,
+  terminalImageProblem,
+  type TerminalImagePasteResult,
+} from "./terminalImagePaste";
+import {
   deleteSnapshot as deleteSnapshotIdb,
   loadAllSnapshots as loadAllSnapshotsIdb,
   saveSnapshot as saveSnapshotIdb,
@@ -1265,6 +1277,10 @@ interface AppState {
    *  `pendingTerminalDeliveries` until the transcript records it. */
   sendTerminalConversationMessage: (paneId: number, text: string) => { success: boolean; error?: string; sendId?: string };
   sendTerminalResize: (paneId: number, cols: number, rows: number) => void;
+  /** Send an image pasted or dropped into a terminal tab to the machine that
+   *  runs it. Resolves once: `saved` with the text to paste into the tab,
+   *  or why nothing was pasted. Never resent. */
+  pasteTerminalImage: (paneId: number, file: File) => Promise<TerminalImagePasteResult>;
 
 }
 
@@ -2411,6 +2427,7 @@ export const useStore = create<AppState>((set, get) => ({
           TAB_AUTOPILOT_CAPABILITY,
           PROJECT_AUTOPILOT_PROMPTS_CAPABILITY,
           PROJECT_OPEN_STATE_CAPABILITY,
+          TERMINAL_IMAGE_PASTE_CAPABILITY,
         ],
         client_kind: "web",
         app_version: process.env.NEXT_PUBLIC_WEB_UI_VERSION || "development",
@@ -2476,6 +2493,9 @@ export const useStore = create<AppState>((set, get) => ({
       markAutopilotRequestsUnconfirmed(set, "connection", (request) =>
         request.status === "pending"
           && (autopilotRequestGenerations.get(request.requestId) ?? 0) <= generation);
+      // A pasted image's receipt goes only to the connection that sent it.
+      // The image may have been saved; nothing is pasted or sent again.
+      abandonTerminalImagePastes();
       // A change to saved prompts may already be in the project's .apas.
       markAutopilotPromptRequestsUnconfirmed(set, "connection", (request) =>
         request.status === "pending"
@@ -4052,6 +4072,58 @@ export const useStore = create<AppState>((set, get) => ({
       pane_id: paneId,
       data_b64: encodeBase64(bytes),
     }));
+  },
+
+  pasteTerminalImage: async (paneId: number, file: File): Promise<TerminalImagePasteResult> => {
+    const problem = terminalImageProblem(file);
+    if (problem) return { status: "refused", reason: problem };
+    const before = get();
+    if (!before.ws || before.ws.readyState !== WebSocket.OPEN) {
+      return { status: "unavailable", reason: TERMINAL_IMAGE_TEXTS.notConnected };
+    }
+    if (!before.negotiatedCapabilities.has(TERMINAL_IMAGE_PASTE_CAPABILITY)) {
+      return { status: "unavailable", reason: TERMINAL_IMAGE_TEXTS.serverCannot };
+    }
+    if (!before.sessionId || sessionProjectIsBeingDeleted(before)) {
+      return { status: "unavailable", reason: TERMINAL_IMAGE_TEXTS.noSession };
+    }
+    const pane = before.paneConfigs.find((candidate) => candidate.pane_id === paneId);
+    if (pane && isRetiredProviderModel(pane.provider, pane.model)) {
+      return { status: "unavailable", reason: TERMINAL_IMAGE_TEXTS.readOnly };
+    }
+    let dataB64: string;
+    try {
+      dataB64 = await readFileAsBase64(file);
+    } catch {
+      return { status: "unavailable", reason: TERMINAL_IMAGE_TEXTS.unreadable };
+    }
+    // Reading took a moment: the image goes to the session it was pasted
+    // into, over the connection that will hear its answer, or nowhere.
+    const { ws, sessionId } = get();
+    if (!ws || ws.readyState !== WebSocket.OPEN) {
+      return { status: "unavailable", reason: TERMINAL_IMAGE_TEXTS.notConnected };
+    }
+    if (sessionId !== before.sessionId || !sessionId) {
+      return { status: "unavailable", reason: TERMINAL_IMAGE_TEXTS.noSession };
+    }
+    const requestId = newTerminalImageRequestId();
+    const answer = awaitTerminalImageReceipt(requestId, sessionId, paneId);
+    try {
+      ws.send(JSON.stringify({
+        type: "paste_terminal_image",
+        session_id: sessionId,
+        pane_id: paneId,
+        request_id: requestId,
+        mime_type: file.type || "image/png",
+        data_b64: dataB64,
+      }));
+    } catch {
+      settleTerminalImagePaste(requestId, {
+        status: "unavailable",
+        reason: TERMINAL_IMAGE_TEXTS.notConnected,
+      });
+    }
+    return answer;
   },
 
   sendTerminalConversationMessage: (paneId: number, text: string) => {
@@ -5937,6 +6009,10 @@ export function handleServerMessage(
 
     case "pane_autopilot_receipt":
       applyAutopilotReceipt(data, set, get);
+      break;
+
+    case "terminal_image_paste_receipt":
+      applyTerminalImageReceipt(data);
       break;
 
     case "autopilot_prompts_receipt":
