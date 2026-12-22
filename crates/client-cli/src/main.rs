@@ -34,6 +34,7 @@ mod provider_availability;
 mod provider_local;
 mod summary_runner;
 mod supervisor;
+mod terminal_image_store;
 mod terminal_pane;
 mod transcript;
 mod tui;

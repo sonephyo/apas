@@ -13912,6 +13912,57 @@ pub enum ProjectOutcome {
 /// else.
 pub type ProjectStopReason = Arc<Mutex<Option<String>>>;
 
+/// Save one image pasted into terminal tab `pane_id`, for
+/// `ServerToCli::PasteTerminalImage`. It writes up to 10 MB, so it runs off
+/// the async path. Nothing is written to the terminal: the viewer pastes the
+/// returned text, as it pastes any text, so the provider's own paste handling
+/// (bracketed or not) applies and the image is attached as it is locally.
+fn paste_terminal_image(
+    session_id: Uuid,
+    target_session: Uuid,
+    pane_id: u32,
+    mime_type: &str,
+    data_b64: &str,
+    terminal_panes: &TerminalPanes,
+    root: &Path,
+    now: std::time::SystemTime,
+) -> Result<crate::terminal_image_store::SavedImage, String> {
+    if target_session != session_id {
+        return Err("This tab is not part of the project this machine runs.".to_string());
+    }
+    let runtime = terminal_panes
+        .lock()
+        .ok()
+        .and_then(|runtimes| runtimes.get(&pane_id).cloned());
+    // A disconnected host is alive and adoptable; only an agent that is gone
+    // cannot read the image.
+    let agent_running = runtime.as_ref().is_some_and(|runtime| {
+        matches!(
+            runtime.lifecycle(),
+            shared::TerminalLifecycle::Running | shared::TerminalLifecycle::Disconnected
+        )
+    });
+    if !agent_running {
+        return Err(
+            "This tab's agent is not running. Reboot it, then paste the image again.".to_string(),
+        );
+    }
+    if data_b64.len() > shared::terminal_image_max_base64_len() {
+        return Err(shared::TERMINAL_IMAGE_TOO_LARGE.to_string());
+    }
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(data_b64.as_bytes())
+        .map_err(|_| "The pasted image could not be read.".to_string())?;
+    crate::terminal_image_store::save_pasted_image(
+        root,
+        &session_id.to_string(),
+        pane_id,
+        mime_type,
+        &bytes,
+        now,
+    )
+}
+
 /// Answer one `ServerToCli::ControlPaneAutopilot`. It blocks while the tab
 /// answers, so it runs off the async path, and every path through it ends in
 /// exactly one receipt.
@@ -14055,6 +14106,8 @@ fn cli_capabilities(
         // through the locked merge.
         shared::PROJECT_AUTOPILOT_PROMPTS_CAPABILITY.to_string(),
         shared::CLI_LIFECYCLE_CAPABILITY.to_string(),
+        // Pasted images are saved host-locally for the tab's agent to read.
+        shared::TERMINAL_IMAGE_PASTE_CAPABILITY.to_string(),
     ];
     if pane_summaries {
         capabilities.push(shared::PANE_WORK_SUMMARY_CAPABILITY.to_string());
@@ -16003,6 +16056,40 @@ async fn run_server_connection(
                                                     });
                                                 });
                                             }
+                                            ServerToCli::PasteTerminalImage {
+                                                session_id: target_session, pane_id, request_id, mime_type, data_b64,
+                                            } => {
+                                                let runtimes = terminal_panes.clone();
+                                                let result_tx = omp_answer_tx.clone();
+                                                // Writing up to 10 MB must not hold up this task,
+                                                // which serves every other message for the project.
+                                                tokio::task::spawn_blocking(move || {
+                                                    let saved = paste_terminal_image(
+                                                        session_id, target_session, pane_id,
+                                                        &mime_type, &data_b64, &runtimes,
+                                                        &crate::terminal_image_store::default_root(),
+                                                        std::time::SystemTime::now(),
+                                                    );
+                                                    let receipt = match saved {
+                                                        Ok(saved) => {
+                                                            tracing::info!(pane_id, path = %saved.path.display(), "saved a pasted image");
+                                                            CliToServer::TerminalImagePasteReceipt {
+                                                                session_id: target_session, pane_id, request_id,
+                                                                outcome: shared::TerminalImagePasteOutcome::Saved,
+                                                                path: Some(saved.path.to_string_lossy().into_owned()),
+                                                                paste_text: Some(saved.paste_text),
+                                                                reason: None,
+                                                            }
+                                                        }
+                                                        Err(reason) => CliToServer::TerminalImagePasteReceipt {
+                                                            session_id: target_session, pane_id, request_id,
+                                                            outcome: shared::TerminalImagePasteOutcome::Refused,
+                                                            path: None, paste_text: None, reason: Some(reason),
+                                                        },
+                                                    };
+                                                    let _ = result_tx.blocking_send(receipt);
+                                                });
+                                            }
                                             ServerToCli::ControlPaneAutopilot {
                                                 session_id: target_session, pane_id, request_id, command,
                                             } => {
@@ -16720,4 +16807,197 @@ async fn run_server_connection(
     }
 
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod terminal_image_paste_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::SystemTime;
+
+    const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR";
+
+    fn png_b64() -> String {
+        base64::engine::general_purpose::STANDARD.encode(PNG)
+    }
+
+    /// A terminal tab whose agent is a shell that sleeps, as the tab's own
+    /// process group, registered as `pane_id`.
+    fn running_tab(
+        root: &Path,
+        session_id: Uuid,
+        pane_id: u32,
+        terminal_panes: &TerminalPanes,
+    ) -> crate::terminal_pane::TerminalRuntimeHandle {
+        let agent = root.join("agent");
+        std::fs::write(&agent, "#!/bin/sh\nexec sleep 600\n").unwrap();
+        std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let (server_tx, _server_rx) = tokio_mpsc::channel(256);
+        let handle = crate::terminal_pane::TerminalHandle::spawn(
+            pane_id,
+            session_id,
+            Uuid::new_v4(),
+            &Provider::Codex,
+            agent.to_str().unwrap(),
+            root.to_str().unwrap(),
+            &[],
+            false,
+            None,
+            server_tx,
+        )
+        .unwrap();
+        let handle = crate::terminal_pane::TerminalRuntimeHandle::Direct(handle);
+        terminal_panes
+            .lock()
+            .unwrap()
+            .insert(pane_id, handle.clone());
+        handle
+    }
+
+    fn paste(
+        session_id: Uuid,
+        target: Uuid,
+        pane_id: u32,
+        data_b64: &str,
+        terminal_panes: &TerminalPanes,
+        store: &Path,
+    ) -> Result<crate::terminal_image_store::SavedImage, String> {
+        super::paste_terminal_image(
+            session_id,
+            target,
+            pane_id,
+            "image/png",
+            data_b64,
+            terminal_panes,
+            store,
+            SystemTime::now(),
+        )
+    }
+
+    #[test]
+    fn a_running_tab_gets_the_image_saved_and_its_path_to_paste() {
+        let root = tempfile::tempdir().unwrap();
+        let store = root.path().join("images");
+        let session_id = Uuid::new_v4();
+        let terminal_panes: TerminalPanes = Arc::new(Mutex::new(HashMap::new()));
+        let tab = running_tab(root.path(), session_id, 4, &terminal_panes);
+
+        let saved = paste(
+            session_id,
+            session_id,
+            4,
+            &png_b64(),
+            &terminal_panes,
+            &store,
+        )
+        .unwrap();
+        assert_eq!(std::fs::read(&saved.path).unwrap(), PNG);
+        assert!(saved
+            .path
+            .starts_with(store.join(session_id.to_string()).join("pane-4")));
+        assert_eq!(
+            saved.paste_text,
+            shared::terminal_image_paste_text(&saved.path.to_string_lossy())
+        );
+        tab.shutdown();
+    }
+
+    #[test]
+    fn a_tab_without_a_running_agent_is_refused_and_nothing_is_written() {
+        let root = tempfile::tempdir().unwrap();
+        let store = root.path().join("images");
+        let session_id = Uuid::new_v4();
+        let terminal_panes: TerminalPanes = Arc::new(Mutex::new(HashMap::new()));
+        let error = paste(
+            session_id,
+            session_id,
+            4,
+            &png_b64(),
+            &terminal_panes,
+            &store,
+        )
+        .unwrap_err();
+        assert_eq!(
+            error,
+            "This tab's agent is not running. Reboot it, then paste the image again."
+        );
+        assert!(!store.exists());
+
+        // An agent that ended by itself is no different.
+        let tab = running_tab(root.path(), session_id, 4, &terminal_panes);
+        let group = tab.process_group_id().expect("the agent leads its group");
+        // SAFETY: signals only the test agent's own process group.
+        unsafe { libc::kill(-group, libc::SIGKILL) };
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while tab.lifecycle() != shared::TerminalLifecycle::Exited {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the agent never ended"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(paste(
+            session_id,
+            session_id,
+            4,
+            &png_b64(),
+            &terminal_panes,
+            &store
+        )
+        .is_err());
+        assert!(!store.exists());
+    }
+
+    #[test]
+    fn an_image_for_another_project_or_one_that_is_not_an_image_is_refused() {
+        let root = tempfile::tempdir().unwrap();
+        let store = root.path().join("images");
+        let session_id = Uuid::new_v4();
+        let terminal_panes: TerminalPanes = Arc::new(Mutex::new(HashMap::new()));
+        let tab = running_tab(root.path(), session_id, 4, &terminal_panes);
+
+        assert_eq!(
+            paste(
+                session_id,
+                Uuid::new_v4(),
+                4,
+                &png_b64(),
+                &terminal_panes,
+                &store
+            )
+            .unwrap_err(),
+            "This tab is not part of the project this machine runs."
+        );
+        assert_eq!(
+            paste(session_id, session_id, 4, "%%%", &terminal_panes, &store).unwrap_err(),
+            "The pasted image could not be read."
+        );
+        let text = base64::engine::general_purpose::STANDARD.encode(b"rm -rf /");
+        assert_eq!(
+            paste(session_id, session_id, 4, &text, &terminal_panes, &store).unwrap_err(),
+            shared::TERMINAL_IMAGE_UNSUPPORTED
+        );
+        let huge = "A".repeat(shared::terminal_image_max_base64_len() + 4);
+        assert_eq!(
+            paste(session_id, session_id, 4, &huge, &terminal_panes, &store).unwrap_err(),
+            shared::TERMINAL_IMAGE_TOO_LARGE
+        );
+        assert!(!store.exists());
+        tab.shutdown();
+    }
+
+    #[test]
+    fn the_cli_advertises_image_paste() {
+        // Whether or not the run can share its project with other machines:
+        // saving an image is local to the machine that runs the tab.
+        for capable in [true, false] {
+            let instance = InstanceIdentity {
+                machine_id: Uuid::new_v4(),
+                hostname: Some("zoo-005".to_string()),
+                capable,
+            };
+            let capabilities = super::cli_capabilities(&instance, false, false);
+            assert!(capabilities.contains(&shared::TERMINAL_IMAGE_PASTE_CAPABILITY.to_string()));
+        }
+    }
 }
