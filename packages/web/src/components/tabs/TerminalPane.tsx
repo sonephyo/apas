@@ -21,6 +21,14 @@ import {
   handleTerminalClipboardKey,
   WriteOnlyTerminalClipboardProvider,
 } from "@/lib/terminalClipboard";
+import {
+  dragCarriesFiles,
+  imageFilesOf,
+  pasteCarriesOnlyImages,
+  TERMINAL_IMAGE_PASTE_CAPABILITY,
+  TERMINAL_IMAGE_TEXTS,
+  terminalImageResultMessage,
+} from "@/lib/terminalImagePaste";
 import "@xterm/xterm/css/xterm.css";
 
 /**
@@ -228,6 +236,9 @@ export function TerminalPane({
   const sendTerminalInput = useStore((s) => s.sendTerminalInput);
   const sendTerminalResize = useStore((s) => s.sendTerminalResize);
   const connected = useStore((s) => s.connected);
+  const pasteTerminalImage = useStore((s) => s.pasteTerminalImage);
+  const imagePasteNegotiated = useStore((s) =>
+    Boolean(s.negotiatedCapabilities?.has(TERMINAL_IMAGE_PASTE_CAPABILITY)));
   // Subscribing to the theme is what makes the *picker* reach the terminal.
   // Watching matchMedia alone only caught OS changes, so choosing Solarized
   // left the terminal on the old palette until the OS happened to flip.
@@ -289,6 +300,107 @@ export function TerminalPane({
     lastSizeRef.current = { cols: 0, rows: 0 };
     applyFit();
   }, [inputDisabledReason, applyFit]);
+
+  // Images pasted or dropped into the terminal. The status line says what
+  // happened to them: an image is never pasted silently and never resent.
+  const [imageStatus, setImageStatus] = useState<{
+    tone: "busy" | "done" | "error";
+    text: string;
+  } | null>(null);
+  const [dragActive, setDragActive] = useState(false);
+  const imageStatusTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const showImageStatus = useCallback((
+    status: { tone: "busy" | "done" | "error"; text: string } | null,
+    clearAfterMs?: number,
+  ) => {
+    if (imageStatusTimerRef.current) clearTimeout(imageStatusTimerRef.current);
+    imageStatusTimerRef.current = null;
+    setImageStatus(status);
+    if (status && clearAfterMs) {
+      imageStatusTimerRef.current = setTimeout(() => setImageStatus(null), clearAfterMs);
+    }
+  }, []);
+  useEffect(() => () => {
+    if (imageStatusTimerRef.current) clearTimeout(imageStatusTimerRef.current);
+  }, []);
+
+  // Read by the listeners the terminal-lifetime effect installs, so neither
+  // changing recreates the terminal.
+  const inputDisabledReasonRef = useRef(inputDisabledReason);
+  inputDisabledReasonRef.current = inputDisabledReason;
+  const imagePasteNegotiatedRef = useRef(imagePasteNegotiated);
+  imagePasteNegotiatedRef.current = imagePasteNegotiated;
+  const imageBusyRef = useRef(false);
+  const imageQueueRef = useRef<File[]>([]);
+
+  /** Send images to the tab's machine one at a time and paste the text each
+   *  answer carries, as if the person had pasted the saved file's path. The
+   *  agent attaches it then, as it does a path pasted in a local terminal.
+   *  Images go one at a time, in the order they were pasted or dropped. */
+  const sendImages = useCallback(async (files: File[]) => {
+    if (files.length === 0) return;
+    const disabled = inputDisabledReasonRef.current;
+    if (disabled) {
+      showImageStatus({ tone: "error", text: disabled }, 6000);
+      return;
+    }
+    if (!imagePasteNegotiatedRef.current) {
+      showImageStatus({ tone: "error", text: TERMINAL_IMAGE_TEXTS.serverCannot }, 6000);
+      return;
+    }
+    // An image pasted while another is being sent waits its turn behind it.
+    imageQueueRef.current.push(...files);
+    if (imageBusyRef.current) {
+      showImageStatus({
+        tone: "busy",
+        text: `${TERMINAL_IMAGE_TEXTS.uploading} (${imageQueueRef.current.length} more waiting)`,
+      });
+      return;
+    }
+    imageBusyRef.current = true;
+    try {
+      let attached = 0;
+      for (let file = imageQueueRef.current.shift(); file; file = imageQueueRef.current.shift()) {
+        const waiting = imageQueueRef.current.length;
+        showImageStatus({
+          tone: "busy",
+          text: waiting > 0
+            ? `${TERMINAL_IMAGE_TEXTS.uploading} (${waiting} more waiting)`
+            : TERMINAL_IMAGE_TEXTS.uploading,
+        });
+        const result = await pasteTerminalImage(paneId, file);
+        const term = termRef.current;
+        if (result.status !== "saved") {
+          // The first image that is not saved stops the ones behind it.
+          imageQueueRef.current = [];
+          showImageStatus({ tone: "error", text: terminalImageResultMessage(result) }, 8000);
+          return;
+        }
+        if (!term || inputDisabledRef.current) {
+          imageQueueRef.current = [];
+          showImageStatus({
+            tone: "error",
+            text: inputDisabledReasonRef.current
+              ? `${TERMINAL_IMAGE_TEXTS.savedNotPasted} ${inputDisabledReasonRef.current}`
+              : TERMINAL_IMAGE_TEXTS.savedNotPasted,
+          }, 8000);
+          return;
+        }
+        // Separate consecutive images so each path is read on its own.
+        term.paste(attached > 0 ? ` ${result.pasteText}` : result.pasteText);
+        attached += 1;
+      }
+      showImageStatus({
+        tone: "done",
+        text: attached > 1 ? `${attached} images attached` : TERMINAL_IMAGE_TEXTS.saved,
+      }, 2500);
+      termRef.current?.focus();
+    } finally {
+      imageBusyRef.current = false;
+    }
+  }, [paneId, pasteTerminalImage, showImageStatus]);
+  const sendImagesRef = useRef(sendImages);
+  sendImagesRef.current = sendImages;
 
   // Terminal lifetime: created once per pane, torn down on unmount.
   useEffect(() => {
@@ -364,6 +476,46 @@ export function TerminalPane({
       handleTerminalClipboardKey(event, term.hasSelection()),
     );
 
+    // A paste that carries only an image (a screenshot, an image copied from
+    // a page) is sent to the tab's machine instead of being dropped: xterm
+    // reads text only, so it would paste nothing. Caught in the capture
+    // phase, before xterm's own listener on its textarea. A paste with text
+    // stays xterm's, as before.
+    const onPaste = (event: ClipboardEvent) => {
+      if (!pasteCarriesOnlyImages(event.clipboardData)) return;
+      event.preventDefault();
+      event.stopPropagation();
+      void sendImagesRef.current(imageFilesOf(event.clipboardData));
+    };
+    // A file dropped on the page would otherwise be opened by the browser in
+    // place of the app.
+    const onDragOver = (event: DragEvent) => {
+      if (!dragCarriesFiles(event.dataTransfer)) return;
+      event.preventDefault();
+      if (event.dataTransfer) event.dataTransfer.dropEffect = "copy";
+      setDragActive(true);
+    };
+    const onDragLeave = (event: DragEvent) => {
+      if (event.relatedTarget instanceof Node && container.contains(event.relatedTarget)) return;
+      setDragActive(false);
+    };
+    const onDrop = (event: DragEvent) => {
+      if (!dragCarriesFiles(event.dataTransfer)) return;
+      event.preventDefault();
+      event.stopPropagation();
+      setDragActive(false);
+      const images = imageFilesOf(event.dataTransfer);
+      if (images.length === 0) {
+        showImageStatus({ tone: "error", text: TERMINAL_IMAGE_TEXTS.dropOnlyImages }, 6000);
+        return;
+      }
+      void sendImagesRef.current(images);
+    };
+    container.addEventListener("paste", onPaste, true);
+    container.addEventListener("dragover", onDragOver);
+    container.addEventListener("dragleave", onDragLeave);
+    container.addEventListener("drop", onDrop);
+
     const observer = new ResizeObserver(() => applyFit());
     observer.observe(container);
     applyFit();
@@ -371,6 +523,10 @@ export function TerminalPane({
 
     return () => {
       disposed = true;
+      container.removeEventListener("paste", onPaste, true);
+      container.removeEventListener("dragover", onDragOver);
+      container.removeEventListener("dragleave", onDragLeave);
+      container.removeEventListener("drop", onDrop);
       observer.disconnect();
       unsubscribe();
       onData.dispose();
@@ -378,7 +534,7 @@ export function TerminalPane({
       termRef.current = null;
       fitRef.current = null;
     };
-  }, [paneId, sendTerminalInput, applyFit]);
+  }, [paneId, sendTerminalInput, applyFit, showImageStatus]);
 
   // Restore focus when this pane becomes the visible one.
   //
@@ -432,6 +588,20 @@ export function TerminalPane({
       )}
       {/* The title explains, where the typing happens, why keys do nothing. */}
       <div ref={containerRef} title={inputDisabledReason} className="min-h-0 flex-1 overflow-hidden p-1" />
+      {(dragActive || imageStatus) && (
+        <div
+          role="status"
+          aria-live="polite"
+          data-testid="terminal-image-status"
+          className={`pointer-events-none absolute right-3 top-2 z-10 max-w-[80%] rounded border px-2 py-1 text-xs shadow-sm ${
+            !dragActive && imageStatus?.tone === "error"
+              ? "border-red-300 bg-red-50 text-red-800 dark:border-red-800 dark:bg-red-950 dark:text-red-200"
+              : "border-neutral-300 bg-white text-neutral-700 dark:border-neutral-700 dark:bg-neutral-900 dark:text-neutral-200"
+          }`}
+        >
+          {dragActive ? "Drop an image to attach it to the prompt" : imageStatus?.text}
+        </div>
+      )}
     </div>
   );
 }
