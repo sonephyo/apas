@@ -5,6 +5,7 @@ pub mod jobs;
 pub mod messages;
 pub mod mobile;
 pub mod project_open_state;
+pub mod terminal_image;
 pub mod work_summary;
 pub mod workers;
 
@@ -15,5 +16,6 @@ pub use jobs::*;
 pub use messages::*;
 pub use mobile::*;
 pub use project_open_state::*;
+pub use terminal_image::*;
 pub use work_summary::*;
 pub use workers::*;
