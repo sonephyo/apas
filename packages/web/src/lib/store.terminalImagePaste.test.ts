@@ -1,7 +1,7 @@
 // Image paste through the store: what the server is sent, and what a paste
 // resolves to. The waiting and the receipt parsing are tested beside
 // `terminalImagePaste.ts`; this is the wire.
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { handleServerMessage, useStore } from "./store";
 import {
   abandonTerminalImagePastes,
@@ -17,13 +17,18 @@ const PNG = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 
 function fakeSocket() {
   const sent: Record<string, unknown>[] = [];
-  return {
-    sent,
-    ws: {
-      readyState: WebSocket.OPEN,
-      send: (raw: string) => sent.push(JSON.parse(raw)),
-    } as unknown as WebSocket,
+  const close = vi.fn();
+  const ws = {
+    readyState: WebSocket.OPEN,
+    bufferedAmount: 0,
+    send: (raw: string) => {
+      sent.push(JSON.parse(raw));
+      // Like a browser: the frame is held until the test lets it go.
+      ws.bufferedAmount += raw.length;
+    },
+    close,
   };
+  return { sent, ws: ws as unknown as WebSocket, socket: ws, close };
 }
 
 function png(name = "image.png"): File {
@@ -50,6 +55,7 @@ beforeEach(() => {
 
 afterEach(() => {
   abandonTerminalImagePastes();
+  vi.useRealTimers();
 });
 
 describe("pasteTerminalImage", () => {
@@ -188,6 +194,115 @@ describe("pasteTerminalImage", () => {
     abandonTerminalImagePastes();
     await expect(result).resolves.toEqual({ status: "unconfirmed" });
     expect(sent).toHaveLength(1);
+  });
+
+  it("reports the upload's progress until all of it has left, sending the image unchanged", async () => {
+    const { ws, sent, socket } = fakeSocket();
+    useStore.setState({
+      ws,
+      sessionId: SID,
+      negotiatedCapabilities: new Set([TERMINAL_IMAGE_PASTE_CAPABILITY]),
+    });
+    const progress: number[] = [];
+    const result = useStore.getState().pasteTerminalImage(PANE, png(), { onProgress: (f) => progress.push(f) });
+    const frame = await sentFrame(sent);
+    expect(frame).toMatchObject({ mime_type: "image/png", data_b64: "iVBORw0KGgo=" });
+    expect(progress).toEqual([0]);
+    socket.bufferedAmount = 0;
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    expect(progress).toEqual([0, 1]);
+    handleServerMessage(
+      { type: "terminal_image_paste_receipt", session_id: SID, pane_id: PANE, request_id: frame.request_id, outcome: "saved", paste_text: "/p.png" },
+      useStore.setState,
+      useStore.getState,
+    );
+    await expect(result).resolves.toEqual({ status: "saved", pasteText: "/p.png" });
+  });
+
+  it("cancels an upload still going after 15 seconds by closing its connection", async () => {
+    const { ws, sent, close } = fakeSocket();
+    useStore.setState({
+      ws,
+      sessionId: SID,
+      negotiatedCapabilities: new Set([TERMINAL_IMAGE_PASTE_CAPABILITY]),
+    });
+    const result = useStore.getState().pasteTerminalImage(PANE, png());
+    await sentFrame(sent);
+    vi.useFakeTimers();
+    vi.advanceTimersByTime(15_000);
+    await expect(result).resolves.toEqual({ status: "unavailable", reason: TERMINAL_IMAGE_TEXTS.tooSlow });
+    expect(close).toHaveBeenCalledTimes(1);
+    expect(sent).toHaveLength(1);
+  });
+
+  it("never closes a newer connection when an old one's upload runs out of time", async () => {
+    const old = fakeSocket();
+    useStore.setState({
+      ws: old.ws,
+      sessionId: SID,
+      negotiatedCapabilities: new Set([TERMINAL_IMAGE_PASTE_CAPABILITY]),
+    });
+    const result = useStore.getState().pasteTerminalImage(PANE, png());
+    await sentFrame(old.sent);
+    const newer = fakeSocket();
+    useStore.setState({ ws: newer.ws });
+    vi.useFakeTimers();
+    vi.advanceTimersByTime(15_000);
+    await expect(result).resolves.toMatchObject({ status: "unavailable" });
+    expect(old.close).not.toHaveBeenCalled();
+    expect(newer.close).not.toHaveBeenCalled();
+  });
+
+  it("sends nothing when cancelled before the image went out", async () => {
+    const { ws, sent } = fakeSocket();
+    useStore.setState({
+      ws,
+      sessionId: SID,
+      negotiatedCapabilities: new Set([TERMINAL_IMAGE_PASTE_CAPABILITY]),
+    });
+    const abort = new AbortController();
+    const result = useStore.getState().pasteTerminalImage(PANE, png(), { signal: abort.signal });
+    abort.abort();
+    await expect(result).resolves.toEqual({ status: "cancelled" });
+    expect(sent).toEqual([]);
+  });
+
+  it("stops an upload under way by closing its connection when cancelled", async () => {
+    const { ws, sent, close } = fakeSocket();
+    useStore.setState({
+      ws,
+      sessionId: SID,
+      negotiatedCapabilities: new Set([TERMINAL_IMAGE_PASTE_CAPABILITY]),
+    });
+    const abort = new AbortController();
+    const result = useStore.getState().pasteTerminalImage(PANE, png(), { signal: abort.signal });
+    await sentFrame(sent);
+    abort.abort();
+    await expect(result).resolves.toEqual({ status: "cancelled" });
+    expect(close).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps the connection when cancelled after the upload, and ignores a later answer", async () => {
+    const { ws, sent, close, socket } = fakeSocket();
+    useStore.setState({
+      ws,
+      sessionId: SID,
+      negotiatedCapabilities: new Set([TERMINAL_IMAGE_PASTE_CAPABILITY]),
+    });
+    const abort = new AbortController();
+    const result = useStore.getState().pasteTerminalImage(PANE, png(), { signal: abort.signal });
+    const frame = await sentFrame(sent);
+    socket.bufferedAmount = 0;
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    abort.abort();
+    await expect(result).resolves.toEqual({ status: "cancelled" });
+    expect(close).not.toHaveBeenCalled();
+    handleServerMessage(
+      { type: "terminal_image_paste_receipt", session_id: SID, pane_id: PANE, request_id: frame.request_id, outcome: "saved", paste_text: "/late.png" },
+      useStore.setState,
+      useStore.getState,
+    );
+    expect(pendingTerminalImagePasteCount()).toBe(0);
   });
 
   it("asks the server for image paste when it connects", async () => {

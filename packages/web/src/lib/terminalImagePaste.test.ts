@@ -3,6 +3,7 @@ import {
   abandonTerminalImagePastes,
   applyTerminalImageReceipt,
   awaitTerminalImageReceipt,
+  cancelTerminalImagePaste,
   dragCarriesFiles,
   imageFilesOf,
   isPasteableImageType,
@@ -15,6 +16,8 @@ import {
   TERMINAL_IMAGE_TEXTS,
   terminalImageProblem,
   terminalImageResultMessage,
+  uploadingText,
+  watchTerminalImageUpload,
 } from "./terminalImagePaste";
 
 const SID = "11111111-1111-4111-8111-111111111111";
@@ -202,5 +205,141 @@ describe("waiting for the tab's machine", () => {
     expect(terminalImageResultMessage({ status: "refused", reason: "No." })).toBe("No.");
     expect(terminalImageResultMessage({ status: "unavailable", reason: "Offline." })).toBe("Offline.");
     expect(terminalImageResultMessage({ status: "unconfirmed" })).toBe(TERMINAL_IMAGE_TEXTS.unconfirmed);
+  });
+});
+
+describe("watching an upload", () => {
+  /** A socket whose unsent bytes the test sets. */
+  function socket(bufferedAmount = 0) {
+    return { bufferedAmount };
+  }
+
+  it("reports progress, then starts the wait for the answer only once the upload is done", async () => {
+    vi.useFakeTimers();
+    const ws = socket(1000);
+    const progress: number[] = [];
+    const answer = awaitTerminalImageReceipt("up-1", SID, 3, null);
+    let settled = false;
+    void answer.then(() => {
+      settled = true;
+    });
+    watchTerminalImageUpload({ requestId: "up-1", socket: ws, frameBytes: 1000, onProgress: (f) => progress.push(f), limitMs: 60_000 });
+    ws.bufferedAmount = 600;
+    vi.advanceTimersByTime(250);
+    ws.bufferedAmount = 100;
+    vi.advanceTimersByTime(250);
+    // Uploading for longer than the answer's wait does not time it out.
+    vi.advanceTimersByTime(45_000);
+    await Promise.resolve();
+    expect(settled).toBe(false);
+    ws.bufferedAmount = 0;
+    vi.advanceTimersByTime(250);
+    expect(progress).toEqual([0, 0.4, 0.9, 1]);
+    // From here the answer has 30 seconds.
+    vi.advanceTimersByTime(29_999);
+    await Promise.resolve();
+    expect(settled).toBe(false);
+    vi.advanceTimersByTime(1);
+    await expect(answer).resolves.toEqual({ status: "unconfirmed" });
+  });
+
+  it("reads 0% while frames sent before it are still leaving", () => {
+    vi.useFakeTimers();
+    // 500 bytes of something else, then this 1000-byte image.
+    const ws = socket(1500);
+    const progress: number[] = [];
+    void awaitTerminalImageReceipt("up-2", SID, 3, null);
+    watchTerminalImageUpload({ requestId: "up-2", socket: ws, frameBytes: 1000, onProgress: (f) => progress.push(f) });
+    ws.bufferedAmount = 1100;
+    vi.advanceTimersByTime(250);
+    ws.bufferedAmount = 500;
+    vi.advanceTimersByTime(250);
+    expect(progress).toEqual([0, 0.5]);
+  });
+
+  it("finishes an image while another one queued behind it is still leaving", () => {
+    vi.useFakeTimers();
+    const ws = socket(1000);
+    const first: number[] = [];
+    const second: number[] = [];
+    void awaitTerminalImageReceipt("up-3", SID, 3, null);
+    void awaitTerminalImageReceipt("up-4", SID, 4, null);
+    watchTerminalImageUpload({ requestId: "up-3", socket: ws, frameBytes: 1000, onProgress: (f) => first.push(f) });
+    ws.bufferedAmount = 1000 + 2000;
+    watchTerminalImageUpload({ requestId: "up-4", socket: ws, frameBytes: 2000, onProgress: (f) => second.push(f) });
+    // The first has left; the second has not started.
+    ws.bufferedAmount = 2000;
+    vi.advanceTimersByTime(250);
+    expect(first.at(-1)).toBe(1);
+    expect(second).toEqual([0]);
+    ws.bufferedAmount = 0;
+    vi.advanceTimersByTime(250);
+    expect(second.at(-1)).toBe(1);
+  });
+
+  it("gives up after 15 seconds, says the image is too large for the connection, and stops watching", async () => {
+    vi.useFakeTimers();
+    const ws = socket(1000);
+    const onTooSlow = vi.fn();
+    const answer = awaitTerminalImageReceipt("up-5", SID, 3, null);
+    watchTerminalImageUpload({ requestId: "up-5", socket: ws, frameBytes: 1000, onTooSlow });
+    ws.bufferedAmount = 400;
+    vi.advanceTimersByTime(14_750);
+    expect(onTooSlow).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(250);
+    await expect(answer).resolves.toEqual({ status: "unavailable", reason: TERMINAL_IMAGE_TEXTS.tooSlow });
+    expect(onTooSlow).toHaveBeenCalledTimes(1);
+    expect(pendingTerminalImagePasteCount()).toBe(0);
+    vi.advanceTimersByTime(60_000);
+    expect(onTooSlow).toHaveBeenCalledTimes(1);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("stops watching when the answer arrives or the connection drops", () => {
+    vi.useFakeTimers();
+    const ws = socket(1000);
+    void awaitTerminalImageReceipt("up-6", SID, 3, null);
+    watchTerminalImageUpload({ requestId: "up-6", socket: ws, frameBytes: 1000 });
+    applyTerminalImageReceipt({ session_id: SID, pane_id: 3, request_id: "up-6", outcome: "saved", paste_text: "/a.png" });
+    expect(vi.getTimerCount()).toBe(0);
+    const onTooSlow = vi.fn();
+    void awaitTerminalImageReceipt("up-7", SID, 3, null);
+    watchTerminalImageUpload({ requestId: "up-7", socket: ws, frameBytes: 1000, onTooSlow });
+    abandonTerminalImagePastes();
+    expect(vi.getTimerCount()).toBe(0);
+    vi.advanceTimersByTime(20_000);
+    expect(onTooSlow).not.toHaveBeenCalled();
+  });
+
+  it("treats a socket that does not report its buffer as having sent everything", () => {
+    vi.useFakeTimers();
+    const progress: number[] = [];
+    void awaitTerminalImageReceipt("up-8", SID, 3, null);
+    watchTerminalImageUpload({ requestId: "up-8", socket: {} as never, frameBytes: 1000, onProgress: (f) => progress.push(f) });
+    expect(progress).toEqual([1]);
+  });
+
+  it("cancels a paste, saying whether its image was still uploading", async () => {
+    vi.useFakeTimers();
+    const ws = socket(1000);
+    const uploading = awaitTerminalImageReceipt("up-9", SID, 3, null);
+    watchTerminalImageUpload({ requestId: "up-9", socket: ws, frameBytes: 1000 });
+    expect(cancelTerminalImagePaste("up-9")).toBe("uploading");
+    await expect(uploading).resolves.toEqual({ status: "cancelled" });
+    expect(vi.getTimerCount()).toBe(0);
+    const sent = awaitTerminalImageReceipt("up-10", SID, 3, null);
+    watchTerminalImageUpload({ requestId: "up-10", socket: socket(0), frameBytes: 1000 });
+    expect(cancelTerminalImagePaste("up-10")).toBe("sent");
+    await expect(sent).resolves.toEqual({ status: "cancelled" });
+    expect(cancelTerminalImagePaste("up-10")).toBe("none");
+    expect(terminalImageResultMessage({ status: "cancelled" })).toBe("Cancelled. Nothing was pasted.");
+  });
+
+  it("words the upload's progress", () => {
+    expect(uploadingText(0)).toBe("Sending image…");
+    expect(uploadingText(0.009)).toBe("Sending image…");
+    expect(uploadingText(0.456)).toBe("Sending image… 45%");
+    expect(uploadingText(0.999)).toBe("Sending image… 99%");
+    expect(uploadingText(1)).toBe("Saving on the tab's machine…");
   });
 });

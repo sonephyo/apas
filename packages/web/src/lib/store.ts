@@ -15,12 +15,15 @@ import {
   abandonTerminalImagePastes,
   applyTerminalImageReceipt,
   awaitTerminalImageReceipt,
+  cancelTerminalImagePaste,
   newTerminalImageRequestId,
   readFileAsBase64,
   settleTerminalImagePaste,
   TERMINAL_IMAGE_PASTE_CAPABILITY,
   TERMINAL_IMAGE_TEXTS,
   terminalImageProblem,
+  watchTerminalImageUpload,
+  type TerminalImagePasteOptions,
   type TerminalImagePasteResult,
 } from "./terminalImagePaste";
 import {
@@ -1279,8 +1282,13 @@ interface AppState {
   sendTerminalResize: (paneId: number, cols: number, rows: number) => void;
   /** Send an image pasted or dropped into a terminal tab to the machine that
    *  runs it. Resolves once: `saved` with the text to paste into the tab,
-   *  or why nothing was pasted. Never resent. */
-  pasteTerminalImage: (paneId: number, file: File) => Promise<TerminalImagePasteResult>;
+   *  or why nothing was pasted. Never resent. An upload still going after
+   *  15 seconds is cancelled by closing the connection. */
+  pasteTerminalImage: (
+    paneId: number,
+    file: File,
+    options?: TerminalImagePasteOptions,
+  ) => Promise<TerminalImagePasteResult>;
 
 }
 
@@ -4074,7 +4082,11 @@ export const useStore = create<AppState>((set, get) => ({
     }));
   },
 
-  pasteTerminalImage: async (paneId: number, file: File): Promise<TerminalImagePasteResult> => {
+  pasteTerminalImage: async (
+    paneId: number,
+    file: File,
+    options: TerminalImagePasteOptions = {},
+  ): Promise<TerminalImagePasteResult> => {
     const problem = terminalImageProblem(file);
     if (problem) return { status: "refused", reason: problem };
     const before = get();
@@ -4091,12 +4103,14 @@ export const useStore = create<AppState>((set, get) => ({
     if (pane && isRetiredProviderModel(pane.provider, pane.model)) {
       return { status: "unavailable", reason: TERMINAL_IMAGE_TEXTS.readOnly };
     }
+    if (options.signal?.aborted) return { status: "cancelled" };
     let dataB64: string;
     try {
       dataB64 = await readFileAsBase64(file);
     } catch {
       return { status: "unavailable", reason: TERMINAL_IMAGE_TEXTS.unreadable };
     }
+    if (options.signal?.aborted) return { status: "cancelled" };
     // Reading took a moment: the image goes to the session it was pasted
     // into, over the connection that will hear its answer, or nowhere.
     const { ws, sessionId } = get();
@@ -4107,22 +4121,52 @@ export const useStore = create<AppState>((set, get) => ({
       return { status: "unavailable", reason: TERMINAL_IMAGE_TEXTS.noSession };
     }
     const requestId = newTerminalImageRequestId();
-    const answer = awaitTerminalImageReceipt(requestId, sessionId, paneId);
+    // The wait for the answer starts once the upload is done, not now.
+    const answer = awaitTerminalImageReceipt(requestId, sessionId, paneId, null);
+    const frame = JSON.stringify({
+      type: "paste_terminal_image",
+      session_id: sessionId,
+      pane_id: paneId,
+      request_id: requestId,
+      mime_type: file.type || "image/png",
+      data_b64: dataB64,
+    });
     try {
-      ws.send(JSON.stringify({
-        type: "paste_terminal_image",
-        session_id: sessionId,
-        pane_id: paneId,
-        request_id: requestId,
-        mime_type: file.type || "image/png",
-        data_b64: dataB64,
-      }));
+      ws.send(frame);
     } catch {
       settleTerminalImagePaste(requestId, {
         status: "unavailable",
         reason: TERMINAL_IMAGE_TEXTS.notConnected,
       });
+      return answer;
     }
+    // A WebSocket cannot take back one frame: closing the connection is the
+    // only way to stop an upload. The page reconnects as after any drop.
+    // Only the connection that carried the image is closed.
+    const closeCarrier = () => {
+      if (get().ws !== ws) return;
+      try {
+        ws.close();
+      } catch {
+        // onclose still runs and reconnects.
+      }
+    };
+    const signal = options.signal;
+    if (signal) {
+      const onAbort = () => {
+        if (cancelTerminalImagePaste(requestId) === "uploading") closeCarrier();
+      };
+      signal.addEventListener("abort", onAbort, { once: true });
+      void answer.finally(() => signal.removeEventListener("abort", onAbort));
+    }
+    watchTerminalImageUpload({
+      requestId,
+      socket: ws,
+      // The frame is plain ASCII, so its length is its size in bytes.
+      frameBytes: frame.length,
+      onProgress: options.onProgress,
+      onTooSlow: closeCarrier,
+    });
     return answer;
   },
 
