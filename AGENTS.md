@@ -539,6 +539,7 @@ apas/
 │   │   │   ├── worktree.rs    # Isolated worktree creation/diff/cleanup
 │   │   │   ├── claude.rs      # Claude process wrapper
 │   │   │   ├── terminal_pane.rs # Pty host for kind:"terminal" panes (portable-pty)
+│   │   │   ├── terminal_image_store.rs # Images pasted into terminal tabs: private files under /var/tmp
 │   │   │   ├── omp_activity.mjs # Extension loaded into every OMP tab: activity, questions, autopilot loop
 │   │   │   ├── omp_autopilot.rs # Autopilot: files between the CLI and a tab, request exchange, state relay
 │   │   │   └── mode/
@@ -570,6 +571,7 @@ apas/
 │       ├── src/
 │       │   ├── lib.rs
 │       │   ├── autopilot.rs # Autopilot wire types: spec, actions, state, summary, marker
+│       │   ├── terminal_image.rs # Image paste limits, format sniffing, the path to paste
 │       │   └── messages.rs  # Shared WebSocket/machine message types
 │       └── Cargo.toml
 │
@@ -590,6 +592,7 @@ apas/
 │       │   └── lib/
 │       │       ├── store.ts          # Zustand state, WebSocket message handling
 │       │       ├── terminalBus.ts    # Pty frame fan-out (deliberately NOT zustand)
+│       │       ├── terminalImagePaste.ts # Images pasted or dropped into a terminal tab
 │       │       ├── projectInstances.ts # A session's instances, one per machine
 │       │       ├── tabHosts.ts       # Which machine runs each tab, and why a tab cannot be used
 │       │       ├── projectOpenState.ts # The one model of open/closed: state, each machine's part, Open and Close
@@ -3381,6 +3384,50 @@ reconnect disguised as reboot. Rollback disables new host creation; already
 running compatible hosts should be allowed to close normally or stopped by a
 new daemon. Forcing an old CLI/daemon to clean them up interrupts active
 terminal turns.
+
+## Pasting images into terminal tabs
+
+**Paste an image (Ctrl+V or Cmd+V) into a terminal tab, or drop image files on
+it, and the agent attaches it** as Claude Code and Codex do in a local
+terminal. The tab's machine cannot read the browser's clipboard, and xterm
+pastes text only, so the web sends the image to the machine that runs the tab
+(`paste_terminal_image`). That machine saves it to a private file and answers
+with the file's shell-escaped path (`terminal_image_paste_receipt`). The web
+pastes that path through xterm's `paste()`. Claude Code 2.1.353 and Codex
+0.179.0 turn a pasted image path into `[Image #N]`; this was checked in tmux
+before building on it. The full record, with the smoke test, is
+`docs/terminal-image-paste.md`.
+
+- **A paste with any text stays a text paste.** Only a paste with no text
+  (a screenshot, an image copied from a page) sends an image.
+- **Limits** (`crates/shared/src/terminal_image.rs`): 10 MiB; PNG, JPEG, GIF
+  and WebP, decided by the bytes, not by the browser's MIME type.
+- **Saved at** `/var/tmp/apas-pasted-images-<uid>/<session>/pane-<id>/`.
+  That is host-local, outside the project, so an agent can never commit an
+  image. Directories are `0700` and files `0600`. Each tab keeps its newest
+  50 images, none older than 7 days.
+- **Answered once, never resent.** The server forwards only to the tab's
+  owning instance, after the same checks typed input gets. Only that instance
+  can answer, and the receipt goes only to the sending connection. No answer
+  within 30 s of the upload finishing, or a dropped connection, reads "did
+  not confirm saving it" and pastes nothing.
+- **An upload longer than a second covers the terminal** with its progress
+  and a Cancel button; failures stay on it until dismissed. **An upload still
+  going after 15 s is cancelled** by closing the page's connection, because a
+  WebSocket cannot take back one frame and the page's 30 s connection check
+  would otherwise cut it off with no explanation. That check is deliberately
+  unchanged. Progress is read from `bufferedAmount`, so it runs ahead of the
+  network by the operating system's socket buffers.
+- **Capability `terminal_image_paste_v1`**, negotiated by viewers and by
+  CLIs. Deploy server → web → CLI. An older CLI gets "<host> runs an older
+  APAS that cannot take pasted images. Reboot <host> to update it." A running
+  agent needs no reboot: the CLI saves the image, not the agent.
+- **Not yet:** an Attach button for phones and the native app, images from
+  the conversation view's composer, and a check with OpenCode, OMP or
+  Antigravity, which receive the path as text. Not deployed. Seen in a
+  browser only through the isolated demo; the slow-link cases were not.
+  `scripts/smoke/terminal-image-paste/run.sh` plays the browser over the
+  WebSocket.
 
 ## Loop prompt on Codex, Claude and OpenCode tabs
 
